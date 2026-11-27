@@ -17,58 +17,49 @@ export class DriveLinkSettingsTab extends PluginSettingTab {
     // --- Connection section ---
     new Setting(containerEl).setName("Google Drive connection").setHeading();
 
-    if (this.plugin.isConnected) {
-      new Setting(containerEl)
-        .setName("Status")
-        .setDesc(`Connected as ${this.plugin.settings.accountEmail ?? "unknown"}`);
-
-      new Setting(containerEl)
-        .setName("Disconnect")
-        .setDesc("Remove stored credentials and disconnect from Google Drive.")
-        .addButton((btn) => {
-          btn.setButtonText("Disconnect").setWarning().onClick(async () => {
-            await this.plugin.disconnect();
-            this.display();
-          });
-        });
-    } else {
-      new Setting(containerEl)
-        .setName("Client ID")
-        .setDesc("From your Google Cloud console OAuth credentials")
-        .addText((text) => {
-          text
-            .setPlaceholder("Enter client ID")
-            .setValue(this.plugin.settings.clientId)
-            .onChange(async (value) => {
-              this.plugin.settings.clientId = value.trim();
-              await this.plugin.saveSettings();
-            });
-        });
-
-      new Setting(containerEl)
-        .setName("Client secret")
-        .setDesc("From your Google Cloud console OAuth credentials")
-        .addText((text) => {
-          text.inputEl.type = "password";
-          text
-            .setPlaceholder("Enter client secret")
-            .setValue(this.plugin.settings.clientSecret)
-            .onChange(async (value) => {
-              this.plugin.settings.clientSecret = value.trim();
-              await this.plugin.saveSettings();
-            });
-        });
-
-      new Setting(containerEl)
-        .setName("Connect")
-        .setDesc("Authenticate with Google Drive")
-        .addButton((btn) => {
-          btn.setButtonText("Connect").setCta().onClick(async () => {
-            await this.plugin.startDriveAuthFlow();
-            this.display();
-          });
-        });
+    if (this.plugin.hasLegacyCredentials) {
+      new Setting(containerEl).setName("Legacy credentials detected")
+        .setDesc("Existing credentials remain in this vault until you explicitly migrate or sign out. Settings cannot be saved until then.");
     }
+    if (!this.plugin.isConnected) {
+      const refs = [
+        ["accountId", "1Password account ID"], ["vaultId", "1Password vault ID"], ["itemId", "1Password item ID"],
+      ] as const;
+      for (const [key, label] of refs) {
+        new Setting(containerEl).setName(label).addText((text) => {
+          text.setValue(this.plugin.settings[key]).setDisabled(this.plugin.authInProgress).onChange(async (value) => {
+            await this.plugin.setCredentialRef(key, value);
+          });
+        });
+      }
+      if (this.plugin.hasLegacyCredentials) {
+    // eslint-disable-next-line obsidianmd/ui/sentence-case -- 1Password is a product name.
+        new Setting(containerEl).setName("Migrate to 1Password")
+          .setDesc("Validate the dedicated item and Google refresh before removing legacy settings.")
+          .addButton((btn) => btn.setButtonText("Migrate").onClick(async () => { await this.plugin.migrateLegacy(); this.display(); }));
+      } else {
+        new Setting(containerEl).setName("Connect")
+    // eslint-disable-next-line obsidianmd/ui/sentence-case -- 1Password is a product name.
+          .setDesc("Google can read and download all files your account can access. Root folders only filter searches. Authenticate using the dedicated 1Password item.")
+          .addButton((btn) => btn.setButtonText("Connect").setCta().onClick(async () => { await this.plugin.startDriveAuthFlow(); this.display(); }));
+        if (this.plugin.settings.connected) {
+    // eslint-disable-next-line obsidianmd/ui/sentence-case -- 1Password is a product name.
+          new Setting(containerEl).setName("Reload credentials").setDesc("Unlock 1Password and retry loading this session.")
+            .addButton((btn) => btn.setButtonText("Reload").onClick(async () => {
+    // eslint-disable-next-line obsidianmd/ui/sentence-case -- 1Password is a product name.
+              try { await this.plugin.loadCredentialSession(); } catch { new Notice("Could not load 1Password credentials. Unlock the app and check item access."); }
+              this.display();
+            }));
+        }
+      }
+    } else {
+      new Setting(containerEl).setName("Status").setDesc(`Connected as ${this.plugin.settings.accountEmail ?? "unknown"}`);
+    }
+    new Setting(containerEl).setName("Disconnect / sign out")
+      .setDesc("Disconnect locally and remove the saved refresh token. This does not revoke Google access.")
+      .addButton((btn) => btn.setButtonText("Disconnect").setWarning().onClick(async () => { await this.plugin.disconnect(); this.display(); }));
+
+    if (this.plugin.hasLegacyCredentials) return;
 
     // --- Root folders section ---
     new Setting(containerEl).setName("Search root folders").setHeading();

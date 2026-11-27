@@ -68,11 +68,13 @@ ln -sf "$(pwd)/styles.css" "$PLUGIN_DIR/styles.css"
 
 ## Key Design Decisions
 
+**Credential storage.** A dedicated 1Password API Credential item holds client credentials and the refresh token. Only IDs, roots and display metadata are saved in plugin settings. `credentialStore.ts` uses the desktop-integrated CLI with isolated child environment and JSON stdin for writes. A connected session retains credentials and access tokens in memory: locking 1Password does not clear them or interrupt ordinary renewals. Disconnect or unload clears session references; later loads can require approval. Migration is explicit and validates readback and Google refresh before removing plaintext settings. Disconnect is local and does not revoke Google access.
+
 **Single frontmatter property.** Notes store only `googleDriveFolderUrl`. Obsidian renders URLs as clickable links in the Properties pane natively, so no custom property widget is needed. The folder ID can be parsed from the URL when required internally.
 
 **In-memory folder cache.** The folder tree is crawled via BFS on plugin load and stored in a flat `Map<string, CachedFolder>`. No persistent cache on disk — keeps storage clean and avoids stale data. Users can manually refresh via the settings tab.
 
-**Desktop loopback OAuth.** The plugin spins up a temporary local HTTP server on a random port to receive the OAuth callback. Each user provides their own Google Cloud credentials. This avoids the need for a hosted auth proxy or Google's OAuth app verification process.
+**Desktop loopback OAuth.** The plugin spins up a temporary local HTTP server on a random port to receive the OAuth callback. Each attempt uses a random state and an S256 PKCE verifier. Only a matching GET callback on the expected path is accepted; the listener closes on completion, cancellation, timeout, or error. Each user provides their own Google Cloud credentials.
 
 **User email via Drive API.** The connected account email is fetched from the Drive API `about` endpoint (`/drive/v3/about?fields=user`) rather than the userinfo endpoint. This avoids requiring an additional OAuth scope beyond `drive.readonly`.
 

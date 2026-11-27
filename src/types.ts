@@ -26,12 +26,11 @@ export interface DriveInfo {
 }
 
 export interface PluginSettings {
-  clientId: string;
-  clientSecret: string;
+  accountId: string;
+  vaultId: string;
+  itemId: string;
+  connected: boolean;
   roots: DriveRoot[];
-  accessToken: string | null;
-  refreshToken: string | null;
-  tokenExpiry: number | null;
   accountEmail: string | null;
 }
 
@@ -64,11 +63,6 @@ export interface GoogleFileMetadataResponse {
 }
 
 export const DEFAULT_SETTINGS: PluginSettings = {
-  clientId: "",
-  clientSecret: "",
-  roots: [],
-  accessToken: null,
-  refreshToken: null,
-  tokenExpiry: null,
-  accountEmail: null,
+  accountId: "", vaultId: "", itemId: "", connected: false,
+  roots: [], accountEmail: null,
 };

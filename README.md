@@ -42,9 +42,14 @@ This plugin requires each user to create their own Google Cloud OAuth credential
 
 1. Install and enable the plugin in Obsidian
 2. Open **Settings > Google Drive Folder Link**
-3. Paste your Client ID and Client Secret
-4. Click **Connect** and authorize access in your browser
-5. Add one or more root folders to search within using **Add root folder**
+3. Install the 1Password CLI in `C:\Program Files\1Password CLI\op.exe` or the standard per-user WinGet package location and enable its desktop app integration. Sign in to the desktop app.
+4. In `VPS_secrets`, create a dedicated **API Credential** item for this vault with fields `client_id` and `client_secret` containing the Google credentials. Do not put unrelated secrets or passkeys in this item. Enter the 1Password account, vault and item IDs in plugin settings.
+5. Click **Connect** and authorize access in your browser. The plugin stores the refresh token in that item; access tokens stay in memory.
+6. Add one or more root folders to search within using **Add root folder**.
+
+Existing users must select the dedicated item and explicitly click **Migrate to 1Password**. Migration checks the saved token by refreshing it with Google before removing plaintext settings. A failed migration leaves the legacy record in place for retry; signing out removes it instead. No plaintext backup is created.
+
+The plugin loads credentials once per connected session. Locking 1Password afterward does not erase credentials already in plugin memory or interrupt normal Google token renewals. Disconnect or unloading clears that memory; a later session may ask for desktop approval again. Disconnect removes the stored refresh token but does not revoke Google's grant. Write and readback operations may require additional approval prompts. `drive.readonly` allows Google file read/download access across the account; configured roots only filter searches.
 
 ### 3. Usage
 

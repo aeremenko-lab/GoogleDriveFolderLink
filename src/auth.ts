@@ -1,11 +1,16 @@
 import { requestUrl } from "obsidian";
 import * as http from "http";
+import { randomBytes, createHash } from "crypto";
 import type { GoogleTokenResponse, GoogleAboutResponse } from "./types";
 
 const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const DRIVE_ABOUT_URL = "https://www.googleapis.com/drive/v3/about";
 const SCOPES = "https://www.googleapis.com/auth/drive.readonly";
+
+export class AuthFlowError extends Error {
+  constructor(public readonly reason: "denied" | "timeout" | "listener" | "canceled") { super(reason); }
+}
 
 export interface AuthTokens {
   accessToken: string;
@@ -20,59 +25,64 @@ export interface AuthResult {
 
 export async function startAuthFlow(
   clientId: string,
-  clientSecret: string
+  clientSecret: string,
+  signal?: AbortSignal
 ): Promise<AuthResult> {
-  const { code, redirectUri } = await listenForAuthCode(clientId);
-  const tokens = await exchangeCodeForTokens(
-    code,
-    clientId,
-    clientSecret,
-    redirectUri
-  );
+  const verifier = randomBytes(32).toString("base64url");
+  const state = randomBytes(32).toString("base64url");
+  const challenge = createHash("sha256").update(verifier).digest("base64url");
+  const check = () => { if (signal?.aborted) throw new AuthFlowError("canceled"); };
+  check();
+  const { code, redirectUri } = await listenForAuthCode(clientId, state, challenge, signal);
+  check();
+  const tokens = await exchangeCodeForTokens(code, clientId, clientSecret, redirectUri, verifier);
+  check();
+  if (!tokens.accessToken) throw new Error("Google did not return an access token.");
   const email = await fetchUserEmail(tokens.accessToken);
+  check();
   return { tokens, email };
 }
 
 function listenForAuthCode(
-  clientId: string
+  clientId: string, state: string, challenge: string, signal?: AbortSignal
 ): Promise<{ code: string; redirectUri: string }> {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let redirectUri = "";
+    const finish = (error?: Error, code?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", cancel);
+      server.close();
+      if (error) reject(error); else resolve({ code: code!, redirectUri });
+    };
+    const cancel = () => finish(new AuthFlowError("canceled"));
     const server = http.createServer((req: http.IncomingMessage, res: http.ServerResponse) => {
-      const url = new URL(req.url ?? "", `http://127.0.0.1`);
-      const code = url.searchParams.get("code");
-      const error = url.searchParams.get("error");
-
-      if (error) {
-        res.writeHead(200, { "Content-Type": "text/html" });
-        res.end(
-          "<html><body><h2>Authorization failed.</h2><p>You can close this tab.</p></body></html>"
-        );
-        server.close();
-        reject(new Error(`Auth error: ${error}`));
-        return;
+      let url: URL;
+      try { url = new URL(req.url ?? "", "http://127.0.0.1"); }
+      catch { res.writeHead(400); res.end(); return; }
+      const params = url.searchParams;
+      if (settled || req.method !== "GET" || (req.url ?? "").split("?")[0] !== "/oauth2callback" ||
+          params.getAll("state").length !== 1 || params.get("state") !== state ||
+          params.getAll("code").length > 1 || params.getAll("error").length > 1 ||
+          (!!params.get("code") === !!params.get("error"))) {
+        res.writeHead(400); res.end(); return;
       }
-
-      else if (code) {
-        res.writeHead(200, { "Content-Type": "text/html" });
-        res.end(
-          "<html><body><h2>Authorization successful!</h2><p>You can close this tab and return to Obsidian.</p></body></html>"
-        );
-        const addr = server.address();
-        const port =
-          typeof addr === "object" && addr !== null ? addr.port : 0;
-        server.close();
-        resolve({ code, redirectUri: `http://127.0.0.1:${port}` });
-      } else {
-        res.writeHead(404);
-        res.end();
-      }
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end("<html><body><p>You can close this tab and return to Obsidian.</p></body></html>");
+      if (params.get("error")) finish(new AuthFlowError("denied"));
+      else finish(undefined, params.get("code")!);
     });
-
-    server.listen(0, "127.0.0.1", () => {
+    const timer = setTimeout(() => finish(new AuthFlowError("timeout")), 120_000);
+    server.on("error", () => finish(new AuthFlowError("listener")));
+    signal?.addEventListener("abort", cancel, { once: true });
+    if (signal?.aborted) { cancel(); return; }
+    try { server.listen(0, "127.0.0.1", () => {
+      if (settled) return;
       const addr = server.address();
-      const port =
-        typeof addr === "object" && addr !== null ? addr.port : 0;
-      const redirectUri = `http://127.0.0.1:${port}`;
+      const port = typeof addr === "object" && addr !== null ? addr.port : 0;
+      redirectUri = `http://127.0.0.1:${port}/oauth2callback`;
       const authUrl = new URL(GOOGLE_AUTH_URL);
       authUrl.searchParams.set("client_id", clientId);
       authUrl.searchParams.set("redirect_uri", redirectUri);
@@ -80,13 +90,12 @@ function listenForAuthCode(
       authUrl.searchParams.set("scope", SCOPES);
       authUrl.searchParams.set("access_type", "offline");
       authUrl.searchParams.set("prompt", "consent");
-      window.open(authUrl.toString());
-    });
-
-    activeWindow.setTimeout(() => {
-      server.close();
-      reject(new Error("Auth timed out after 120 seconds"));
-    }, 120_000);
+      authUrl.searchParams.set("state", state);
+      authUrl.searchParams.set("code_challenge", challenge);
+      authUrl.searchParams.set("code_challenge_method", "S256");
+      try { window.open(authUrl.toString()); }
+      catch { finish(new Error("Could not open Google authorization.")); }
+    }); } catch { finish(new AuthFlowError("listener")); }
   });
 }
 
@@ -94,7 +103,8 @@ async function exchangeCodeForTokens(
   code: string,
   clientId: string,
   clientSecret: string,
-  redirectUri: string
+  redirectUri: string,
+  verifier: string
 ): Promise<AuthTokens> {
   const response = await requestUrl({
     url: GOOGLE_TOKEN_URL,
@@ -106,6 +116,7 @@ async function exchangeCodeForTokens(
       client_secret: clientSecret,
       redirect_uri: redirectUri,
       grant_type: "authorization_code",
+      code_verifier: verifier,
     }).toString(),
   });
   const data = response.json as GoogleTokenResponse;
@@ -120,7 +131,7 @@ export async function refreshAccessToken(
   refreshToken: string,
   clientId: string,
   clientSecret: string
-): Promise<{ accessToken: string; expiresAt: number }> {
+): Promise<{ accessToken: string; expiresAt: number; refreshToken?: string }> {
   const response = await requestUrl({
     url: GOOGLE_TOKEN_URL,
     method: "POST",
@@ -136,6 +147,7 @@ export async function refreshAccessToken(
   return {
     accessToken: data.access_token,
     expiresAt: Date.now() + data.expires_in * 1000,
+    refreshToken: data.refresh_token,
   };
 }
 
@@ -145,7 +157,10 @@ async function fetchUserEmail(accessToken: string): Promise<string> {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   const data = response.json as GoogleAboutResponse;
-  return data.user?.emailAddress ?? "unknown";
+  const email = data.user?.emailAddress;
+  if (typeof email !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
+    throw new Error("Google did not return a valid account identity.");
+  return email;
 }
 
 export async function getValidAccessToken(
