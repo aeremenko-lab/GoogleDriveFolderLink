@@ -8,6 +8,16 @@ const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const DRIVE_ABOUT_URL = "https://www.googleapis.com/drive/v3/about";
 const SCOPES = "https://www.googleapis.com/auth/drive.readonly";
 
+export class GoogleAuthorizationError extends Error {
+  constructor() { super("Google authorization expired or was revoked. Reconnect to Google Drive."); }
+}
+export class CredentialSessionError extends Error {
+  constructor() { super("Could not save the replacement refresh token in 1Password. Unlock the app and check item access, then retry."); }
+}
+export class GoogleRequestError extends Error {
+  constructor() { super("Could not reach Google Drive. Check your connection and retry."); }
+}
+
 export class AuthFlowError extends Error {
   constructor(public readonly reason: "denied" | "timeout" | "listener" | "canceled") { super(reason); }
 }
@@ -136,6 +146,7 @@ export async function refreshAccessToken(
     url: GOOGLE_TOKEN_URL,
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    throw: false,
     body: new URLSearchParams({
       refresh_token: refreshToken,
       client_id: clientId,
@@ -143,6 +154,10 @@ export async function refreshAccessToken(
       grant_type: "refresh_token",
     }).toString(),
   });
+  if (response.status >= 400) {
+    if (response.status === 400 && (response.json as { error?: string })?.error === "invalid_grant") throw new GoogleAuthorizationError();
+    throw new GoogleRequestError();
+  }
   const data = response.json as GoogleTokenResponse;
   return {
     accessToken: data.access_token,

@@ -271,7 +271,7 @@ test('real folder crawl and repeated renewals use cached session even when op is
     assert.equal(f.calls.length, 1); f.failEdit = true;
     for (let i = 0; i < 3; i++) { f.plugin.tokenExpiry = 1; await f.plugin.refreshFolderCache(); }
     assert.equal(f.calls.length, 1);
-    assert.equal(f.requests.filter(r => r.url.includes('/token')).length, 3);
+    assert.equal(f.requests.filter(r => r.url.includes('/token')).length, 4); // startup validation plus three renewals
     assert.equal(f.requests.filter(r => r.url.includes('/files?')).length, 3);
     assert.equal(f.plugin.folderCache.state, 'idle');
   } finally { f.restore(); }

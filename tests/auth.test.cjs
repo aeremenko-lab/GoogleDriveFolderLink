@@ -131,6 +131,7 @@ test('replacement refresh is fenced during a pending write and disconnect remove
   try {
     f.plugin.data = { ...refs, connected: true, roots: [] }; await f.plugin.loadSettings(); await f.plugin.loadCredentialSession();
     f.rotate = 'rotated-sentinel'; f.hook = async event => { if (!held && event.type === 'op' && event.command === 'edit') { held = true; reached.resolve(); await release.promise; } };
+    f.plugin.tokenExpiry = 1; // startup now validates and caches an access token
     const renewal = f.plugin.getAccessToken(); renewal.catch(() => {}); await reached.promise;
     const disconnect = f.plugin.disconnect(); release.resolve(); await assert.rejects(renewal, /Session ended/); await disconnect;
     assert.equal(f.plugin.isConnected, false); assert.equal(f.item.fields.some(x => x.label === 'refresh_token'), false);
@@ -142,6 +143,7 @@ test('elapsed expirations renew in memory while 1Password is unavailable, and co
     Date.now = () => now;
     f.plugin.data = { ...refs, connected: true, roots: [] }; await f.plugin.loadSettings(); await f.plugin.loadCredentialSession();
     const initialCalls = f.calls.length; f.locked = true;
+    now += 3600001; // startup validation already obtained an access token
     for (let i = 0; i < 3; i++) {
       const before = f.requests.length;
       const results = await Promise.all([f.plugin.getAccessToken(), f.plugin.getAccessToken()]);
@@ -157,7 +159,7 @@ test('root picker lists personal and Shared Drives and saves selected folder met
   const obsidian = { SuggestModal, Notice: class {}, debounce: fn => fn,
     requestUrl: async options => ({ json: options.url.includes('/drives?') ? { drives: [{ id: 'shared', name: 'Team' }] } : { files: [{ id: 'folder', name: 'Folder', parents: ['parent'] }] } }) };
   const { DriveSelectModal } = load('src/rootPickerModal.ts', { obsidian });
-  const plugin = { app: {}, getAccessToken: async () => 'access', settings: { roots: [] }, saveSettings: async () => { saved++; }, folderCache: { crawlSingleRoot: async () => { crawled++; } } };
+  const plugin = { app: {}, getAccessToken: async () => 'access', settings: { roots: [] }, saveSettings: async () => { saved++; }, refreshFolderCache: async () => { crawled++; } };
   let done = 0; const modal = new DriveSelectModal(plugin, () => done++);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(modal.getSuggestions('').map(x => x.name), ['My Drive', 'Team']);
@@ -197,6 +199,7 @@ test('disconnect saves the durable flag before a pending Google renewal complete
   try {
     f.plugin.data = { ...refs, connected: true, roots: [] }; await f.plugin.loadSettings(); await f.plugin.loadCredentialSession();
     f.hook = async event => { if (event.type === 'request') { reached.resolve(); await release.promise; } };
+    f.plugin.tokenExpiry = 1; // startup now validates and caches an access token
     const renewal = f.plugin.getAccessToken(); renewal.catch(() => {}); await reached.promise;
     const disconnect = f.plugin.disconnect(); await new Promise(resolve => setImmediate(resolve));
     assert.equal(f.plugin.saved.connected, false); assert.equal(f.plugin.isConnected, false);

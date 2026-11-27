@@ -1,4 +1,5 @@
 import { requestUrl } from "obsidian";
+import { GoogleAuthorizationError, GoogleRequestError } from "./auth";
 import type {
   DriveFolder,
   DriveInfo,
@@ -8,6 +9,11 @@ import type {
 } from "./types";
 
 const DRIVE_API_BASE = "https://www.googleapis.com/drive/v3";
+
+function checkResponse(status: number): void {
+  if (status === 401) throw new GoogleAuthorizationError();
+  if (status >= 400) throw new GoogleRequestError();
+}
 
 function validateDriveId(id: string): string {
   if (!/^[a-zA-Z0-9_-]+$/.test(id)) {
@@ -31,8 +37,10 @@ export async function listSharedDrives(
 
     const response = await requestUrl({
       url: `${DRIVE_API_BASE}/drives?${params}`,
+      throw: false,
       headers: { Authorization: `Bearer ${accessToken}` },
     });
+    checkResponse(response.status);
     const data = response.json as GoogleDriveListResponse;
     if (data.drives) {
       drives.push(
@@ -73,8 +81,10 @@ export async function listFolders(
 
     const response = await requestUrl({
       url: `${DRIVE_API_BASE}/files?${params}`,
+      throw: false,
       headers: { Authorization: `Bearer ${accessToken}` },
     });
+    checkResponse(response.status);
     const data = response.json as GoogleFileListResponse;
     if (data.files) {
       folders.push(
@@ -113,8 +123,10 @@ export async function searchFoldersByName(
 
   const response = await requestUrl({
     url: `${DRIVE_API_BASE}/files?${params}`,
+    throw: false,
     headers: { Authorization: `Bearer ${accessToken}` },
   });
+  checkResponse(response.status);
   const data = response.json as GoogleFileListResponse;
   return (data.files ?? []).map((f) => ({
     id: f.id,
@@ -133,8 +145,10 @@ export async function getFolderMetadata(
   });
   const response = await requestUrl({
     url: `${DRIVE_API_BASE}/files/${validateDriveId(folderId)}?${params}`,
+    throw: false,
     headers: { Authorization: `Bearer ${accessToken}` },
   });
+  checkResponse(response.status);
   return response.json as GoogleFileMetadataResponse;
 }
 

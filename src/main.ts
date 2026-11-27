@@ -1,10 +1,10 @@
 import { Menu, Notice, Plugin, TAbstractFile, TFile } from "obsidian";
 import { PluginSettings, DEFAULT_SETTINGS, CachedFolder } from "./types";
-import { startAuthFlow, refreshAccessToken, AuthFlowError } from "./auth";
+import { startAuthFlow, refreshAccessToken, AuthFlowError, GoogleAuthorizationError, GoogleRequestError, CredentialSessionError } from "./auth";
 import { CredentialStore, Credentials } from "./credentialStore";
 import { buildFolderUrl } from "./driveApi";
 import { DriveLinkSettingsTab } from "./settings";
-import { FolderCache } from "./folderCache";
+import { FolderCache, CrawlOutcome } from "./folderCache";
 import { AttachDriveFolderModal } from "./attachModal";
 import { DriveSelectModal } from "./rootPickerModal";
 
@@ -15,6 +15,7 @@ export default class GoogleDriveFolderLinkPlugin extends Plugin {
   private accessToken: string | null = null;
   private tokenExpiry: number | null = null;
   private renewal: Promise<string> | null = null;
+  private sessionLoad: Promise<void> | null = null;
   private store: CredentialStore | null = null;
   private generation = 0;
   private disconnectEpoch = 0;
@@ -25,6 +26,11 @@ export default class GoogleDriveFolderLinkPlugin extends Plugin {
   private unloaded = false;
   private authAttempt: Promise<void> | null = null;
   private disconnecting: Promise<void> | null = null;
+  connectionProblem: "authorization" | "transient" | "credentials" | null = null;
+  private sessionValidationPending = false;
+  private sessionValidated = true;
+  private credentialMessage = "Could not load credentials from 1Password. Unlock the app and check item access, then retry.";
+  get sessionRevision(): number { return this.generation; }
   private authAbort: AbortController | null = null;
 
   get hasLegacyCredentials(): boolean { return this.legacy !== null; }
@@ -35,16 +41,39 @@ export default class GoogleDriveFolderLinkPlugin extends Plugin {
     this.generation++;
     this.authAbort?.abort();
     this.credentials = null; this.accessToken = null; this.tokenExpiry = null;
-    this.store = null; this.renewal = null;
+    this.store = null; this.renewal = null; this.sessionLoad = null; this.sessionValidationPending = false;
   }
   async loadCredentialSession(): Promise<void> {
     if (this.unloaded) throw new Error("Session ended.");
+    if (!this.settings.connected) return;
+    if (this.sessionLoad) return this.sessionLoad;
+    if (this.authAttempt) { await this.authAttempt; return; }
+    const load = this.performCredentialSessionLoad();
+    this.sessionLoad = load;
+    try { await load; } finally { if (this.sessionLoad === load) this.sessionLoad = null; }
+  }
+
+  private async performCredentialSessionLoad(): Promise<void> {
     const generation = this.generation;
-    const store = this.newStore();
-    const credentials = await store.read();
-    if (!credentials.refreshToken) throw new Error("No refresh token was found. Connect again.");
-    if (generation !== this.generation || this.unloaded) return;
-    this.store = store; this.credentials = credentials;
+    this.sessionValidationPending = true;
+    this.sessionValidated = false;
+    this.credentialMessage = "Could not load credentials from 1Password. Unlock the app and check item access, then retry.";
+    try {
+      const store = this.newStore();
+      const credentials = await store.read();
+      if (!credentials.refreshToken) { this.credentialMessage = "No saved refresh token was found in 1Password. Connect again."; throw new Error(this.credentialMessage); }
+      if (generation !== this.generation || this.unloaded) return;
+      this.store = store; this.credentials = credentials;
+      await this.getAccessToken(true);
+      if (generation === this.generation) { this.connectionProblem = null; this.sessionValidated = true; }
+    } catch (error) {
+      if (generation === this.generation) {
+        this.connectionProblem = error instanceof GoogleAuthorizationError ? "authorization" : error instanceof GoogleRequestError ? "transient" : "credentials";
+        if (this.connectionProblem !== "transient") { this.credentials = null; this.store = null; }
+        this.accessToken = null; this.tokenExpiry = null;
+      }
+      throw error;
+    } finally { if (generation === this.generation) { this.sessionValidationPending = false; this.folderCache.notify(); } }
   }
 
   async onload() {
@@ -118,8 +147,7 @@ export default class GoogleDriveFolderLinkPlugin extends Plugin {
 
     if (this.settings.connected && !this.hasLegacyCredentials) {
       try { await this.loadCredentialSession(); }
-    // eslint-disable-next-line obsidianmd/ui/sentence-case -- 1Password is a product name.
-      catch { new Notice("Could not load 1Password credentials. Unlock the app and reload the plugin."); }
+      catch { new Notice(this.connectionMessage); }
     }
     if (!this.unloaded && generation === this.generation && this.isConnected) {
       this.refreshFolderCache().catch((e) => {
@@ -130,6 +158,7 @@ export default class GoogleDriveFolderLinkPlugin extends Plugin {
 
   onunload() {
     this.folderCache.abort();
+    this.folderCache.clear();
     this.clearSession();
     this.unloaded = true;
     this.legacy = null;
@@ -166,7 +195,30 @@ export default class GoogleDriveFolderLinkPlugin extends Plugin {
     await save;
   }
 
-  get isConnected(): boolean { return this.settings.connected && this.credentials !== null; }
+  get isConnected(): boolean { return this.settings.connected && this.credentials !== null && !this.sessionValidationPending && this.sessionValidated && this.connectionProblem !== "authorization"; }
+  get connectionMessage(): string {
+    if (this.connectionProblem === "authorization") return "Google authorization expired or was revoked. Reconnect to Google Drive.";
+    if (this.connectionProblem === "transient") return "Could not reach Google Drive. Check your connection and retry.";
+    return this.credentialMessage;
+  }
+  async retryConnection(): Promise<void> {
+    const generation = this.generation;
+    const loadingCredentials = !this.credentials || this.sessionLoad !== null;
+    try {
+      if (loadingCredentials) await this.loadCredentialSession();
+      else { await this.getAccessToken(); if (generation !== this.generation) return; this.connectionProblem = null; this.sessionValidated = true; }
+      if (generation !== this.generation) return;
+      if (this.isConnected) await this.refreshFolderCache();
+    } catch (error) {
+      if (generation === this.generation) {
+        if (!loadingCredentials) {
+          this.connectionProblem = error instanceof GoogleAuthorizationError ? "authorization" : error instanceof CredentialSessionError ? "credentials" : "transient";
+          if (error instanceof CredentialSessionError) this.credentialMessage = error.message;
+        }
+        new Notice(this.connectionMessage); this.folderCache.notify();
+      }
+    }
+  }
 
   async migrateLegacy(): Promise<void> {
     if (this.migration) return this.migration;
@@ -236,8 +288,15 @@ export default class GoogleDriveFolderLinkPlugin extends Plugin {
   get authInProgress(): boolean { return this.authAttempt !== null; }
   async setCredentialRef(key: "accountId" | "vaultId" | "itemId", value: string): Promise<void> {
     if (this.authInProgress || this.disconnecting || this.unloaded) return;
-    this.settings[key] = value.trim();
-    if (!this.hasLegacyCredentials) await this.saveSettings();
+    const next = value.trim();
+    if (this.settings[key] === next) return;
+    this.folderCache.abort(); this.folderCache.clear(); this.clearSession();
+    this.settings[key] = next;
+    if (!this.hasLegacyCredentials) {
+      this.settings.connected = false; this.settings.accountEmail = null; this.connectionProblem = null;
+      this.folderCache.notify();
+      await this.saveSettings();
+    }
   }
 
   async startDriveAuthFlow(): Promise<void> {
@@ -270,6 +329,12 @@ export default class GoogleDriveFolderLinkPlugin extends Plugin {
     const previousConnected = this.settings.connected;
     const previousEmail = this.settings.accountEmail;
     try {
+      // Existing startup/renewal writes must finish before this attempt can write.
+      // New callers wait for auth, so they cannot start a competing renewal.
+      const pendingLoad = this.sessionLoad;
+      if (pendingLoad) { await pendingLoad.catch(() => {}); check(); }
+      const pendingRenewal = this.renewal;
+      if (pendingRenewal) { await pendingRenewal.catch(() => {}); check(); }
       store = this.store || this.newStore();
       const credentials = this.credentials || await store.read(); check();
       previousToken = credentials.refreshToken;
@@ -292,8 +357,15 @@ export default class GoogleDriveFolderLinkPlugin extends Plugin {
         }
         throw error;
       }
+      this.folderCache.abort();
+      this.generation++;
+      this.sessionValidationPending = false;
+      this.renewal = null;
       this.store = store; this.credentials = saved;
       this.accessToken = result.tokens.accessToken; this.tokenExpiry = result.tokens.expiresAt;
+      this.connectionProblem = null; this.sessionValidated = true;
+      this.folderCache.notify();
+      void this.refreshFolderCache();
       new Notice(`Connected as ${result.email}`);
     } catch (error) {
       // Disconnect waits for this operation and removes the token itself. On unload or
@@ -329,7 +401,8 @@ export default class GoogleDriveFolderLinkPlugin extends Plugin {
     const authAttempt = this.authAttempt;
     const renewal = this.renewal;
     this.folderCache.abort(); this.folderCache.clear(); this.clearSession();
-    this.settings.connected = false; this.settings.accountEmail = null;
+    this.settings.connected = false; this.settings.accountEmail = null; this.connectionProblem = null;
+    this.folderCache.notify();
     const legacy = this.legacy || this.migrationSource; this.legacy = null;
     const refs = { accountId: this.settings.accountId, vaultId: this.settings.vaultId, itemId: this.settings.itemId };
     // Legacy settings have never established ownership of the selected item.
@@ -368,7 +441,7 @@ export default class GoogleDriveFolderLinkPlugin extends Plugin {
 
   removeRoot(rootId: string): void {
     this.settings.roots = this.settings.roots.filter((r) => r.id !== rootId);
-    this.folderCache.removeRoot(rootId);
+    void this.refreshFolderCache();
     void this.saveSettings();
   }
 
@@ -384,35 +457,62 @@ export default class GoogleDriveFolderLinkPlugin extends Plugin {
   }
 
   async attachFolderToFile(file: TFile, folder: CachedFolder): Promise<void> {
+    if (!this.isSelectableFolder(folder)) return;
     const url = buildFolderUrl(folder.id);
-    await this.app.fileManager.processFrontMatter(file, (frontmatter: Record<string, unknown>) => {
-      frontmatter["googleDriveFolderUrl"] = url;
-    });
+    const staleSelection = new Error("Folder selection is no longer available.");
+    try {
+      await this.app.fileManager.processFrontMatter(file, (frontmatter: Record<string, unknown>) => {
+        if (!this.isSelectableFolder(folder)) throw staleSelection;
+        frontmatter["googleDriveFolderUrl"] = url;
+      });
+    } catch (error) {
+      if (error === staleSelection) return;
+      throw error;
+    }
     new Notice(`Attached: ${folder.name}`);
   }
 
-  async refreshFolderCache(): Promise<void> {
-    const enabledRoots = this.settings.roots.filter((r) => r.enabled);
-    if (enabledRoots.length === 0) return;
-    this.folderCache.clear();
-    await this.folderCache.crawlRoots(
-      enabledRoots,
-      () => this.getAccessToken()
-    );
+  isSelectableFolder(folder: CachedFolder): boolean {
+    return this.isConnected && this.settings.roots.some((root) => root.enabled && root.id === folder.rootId) && this.folderCache.contains(folder);
   }
 
-  async getAccessToken(): Promise<string> {
+  async refreshFolderCache(): Promise<CrawlOutcome> {
+    const enabledRoots = this.settings.roots.filter((r) => r.enabled);
+    if (!this.isConnected) { this.folderCache.abort(); this.folderCache.clear(); return "canceled"; }
+    const pending = this.folderCache.crawlRoots(enabledRoots, () => this.getAccessToken());
+    const revision = this.folderCache.revision;
+    const outcome = await pending;
+    if (revision !== this.folderCache.revision) return "canceled";
+    if (outcome === "failed") {
+      this.connectionProblem = this.folderCache.failure;
+      if (this.connectionProblem === "credentials") this.credentialMessage = this.folderCache.error!;
+    } else if (outcome === "success" && this.connectionProblem === "transient") this.connectionProblem = null;
+    this.folderCache.notify();
+    return outcome;
+  }
+
+  async getAccessToken(allowDuringAuth = false): Promise<string> {
     if (!this.credentials?.refreshToken) throw new Error("Credentials unavailable. Unlock 1Password and reload the plugin.");
     if (this.accessToken && this.tokenExpiry && Date.now() < this.tokenExpiry - 60_000) return this.accessToken;
     if (this.renewal) return this.renewal;
+    if (this.authAttempt && !allowDuringAuth) {
+      const generation = this.generation;
+      await this.authAttempt;
+      if (generation !== this.generation || this.unloaded) throw new Error("Session ended.");
+      return this.getAccessToken(true);
+    }
     const credentials = this.credentials;
     const generation = this.generation;
     const disconnectEpoch = this.disconnectEpoch;
     const renewal = (async () => {
       let refreshed: Awaited<ReturnType<typeof refreshAccessToken>>;
       try { refreshed = await refreshAccessToken(credentials.refreshToken!, credentials.clientId, credentials.clientSecret); }
-      catch { throw new Error("Google token renewal failed. Check the connection and retry."); }
-      if (!refreshed.accessToken) throw new Error("Google token renewal returned no access token.");
+      catch (error) {
+        if (generation !== this.generation) throw new Error("Session ended.");
+        if (error instanceof GoogleAuthorizationError) throw error;
+        throw new GoogleRequestError();
+      }
+      if (!refreshed.accessToken) throw new GoogleRequestError();
       if (generation !== this.generation) throw new Error("Session ended.");
       if (refreshed.refreshToken && refreshed.refreshToken !== credentials.refreshToken) {
         if (!this.store) throw new Error("Credential session unavailable. Reload the plugin.");
@@ -429,7 +529,8 @@ export default class GoogleDriveFolderLinkPlugin extends Plugin {
               new Notice("Could not restore the saved 1Password token after unload. Check the dedicated item.");
             }
           }
-          throw error;
+          if (generation !== this.generation) throw error;
+          throw new CredentialSessionError();
         }
         credentials.refreshToken = refreshed.refreshToken;
       }

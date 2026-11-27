@@ -2,6 +2,7 @@ import { SuggestModal, Notice, debounce } from "obsidian";
 import type GoogleDriveFolderLinkPlugin from "./main";
 import type { DriveFolder, DriveRoot } from "./types";
 import { listSharedDrives, searchFoldersByName } from "./driveApi";
+import { GoogleAuthorizationError, CredentialSessionError } from "./auth";
 
 interface DriveOption {
   id: string | null; // null = My Drive
@@ -25,9 +26,11 @@ export class DriveSelectModal extends SuggestModal<DriveOption> {
   }
 
   private async loadDrives(): Promise<void> {
+    const revision = this.plugin.sessionRevision;
     try {
       const token = await this.plugin.getAccessToken();
       const sharedDrives = await listSharedDrives(token);
+      if (revision !== this.plugin.sessionRevision) return;
       this.options = [
         { id: null, name: "My Drive" },
         ...sharedDrives.map((d) => ({ id: d.id, name: d.name })),
@@ -37,9 +40,10 @@ export class DriveSelectModal extends SuggestModal<DriveOption> {
       const self = this as unknown as { updateSuggestions?: () => void };
       self.updateSuggestions?.();
     } catch (e) {
-      new Notice(
-        `Failed to load drives: ${e instanceof Error ? e.message : String(e)}`
-      );
+      if (revision !== this.plugin.sessionRevision) return;
+      this.plugin.connectionProblem = e instanceof GoogleAuthorizationError ? "authorization" : e instanceof CredentialSessionError ? "credentials" : "transient";
+      this.plugin.folderCache.notify();
+      new Notice(this.plugin.connectionMessage);
       this.close();
     }
   }
@@ -77,20 +81,24 @@ class FolderSearchModal extends SuggestModal<DriveFolder> {
 
   private debouncedSearch = debounce(
     async (query: string) => {
+      const revision = this.plugin.sessionRevision;
       try {
         const token = await this.plugin.getAccessToken();
-        this.results = await searchFoldersByName(
+        const results = await searchFoldersByName(
           token,
           query,
           this.driveId
         );
+        if (revision !== this.plugin.sessionRevision) return;
+        this.results = results;
         // Trigger re-render (updateSuggestions is undocumented on SuggestModal)
         const self = this as unknown as { updateSuggestions?: () => void };
         self.updateSuggestions?.();
       } catch (e) {
-        new Notice(
-          `Search failed: ${e instanceof Error ? e.message : String(e)}`
-        );
+        if (revision !== this.plugin.sessionRevision) return;
+        this.plugin.connectionProblem = e instanceof GoogleAuthorizationError ? "authorization" : e instanceof CredentialSessionError ? "credentials" : "transient";
+        this.plugin.folderCache.notify();
+        new Notice(this.plugin.connectionMessage);
       }
     },
     300
@@ -140,9 +148,7 @@ class FolderSearchModal extends SuggestModal<DriveFolder> {
 
     this.plugin.settings.roots.push(root);
     void this.plugin.saveSettings();
-    void this.plugin.folderCache.crawlSingleRoot(root, () =>
-      this.plugin.getAccessToken()
-    );
+    void this.plugin.refreshFolderCache();
     new Notice(`Added root: ${folder.name}`);
     this.onDone();
   }

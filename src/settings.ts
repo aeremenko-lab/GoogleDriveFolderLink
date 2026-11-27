@@ -4,6 +4,10 @@ import type { DriveRoot } from "./types";
 
 export class DriveLinkSettingsTab extends PluginSettingTab {
   plugin: GoogleDriveFolderLinkPlugin;
+  private displayGeneration = 0;
+  private unsubscribe: (() => void) | null = null;
+  private manualRefreshRevision: number | null = null;
+  hide(): void { this.displayGeneration++; this.unsubscribe?.(); this.unsubscribe = null; }
 
   constructor(app: App, plugin: GoogleDriveFolderLinkPlugin) {
     super(app, plugin);
@@ -11,6 +15,14 @@ export class DriveLinkSettingsTab extends PluginSettingTab {
   }
 
   display(): void {
+    this.unsubscribe?.();
+    const status = () => `${this.plugin.isConnected}:${this.plugin.connectionProblem ?? ""}:${this.plugin.connectionMessage}`;
+    const initialStatus = status();
+    this.unsubscribe = this.plugin.folderCache.subscribe(() => {
+      if (this.manualRefreshRevision !== this.plugin.folderCache.revision && status() !== initialStatus) this.display();
+    });
+    const displayGeneration = ++this.displayGeneration;
+    const current = () => displayGeneration === this.displayGeneration;
     const { containerEl } = this;
     containerEl.empty();
 
@@ -36,28 +48,32 @@ export class DriveLinkSettingsTab extends PluginSettingTab {
     // eslint-disable-next-line obsidianmd/ui/sentence-case -- 1Password is a product name.
         new Setting(containerEl).setName("Migrate to 1Password")
           .setDesc("Validate the dedicated item and Google refresh before removing legacy settings.")
-          .addButton((btn) => btn.setButtonText("Migrate").onClick(async () => { await this.plugin.migrateLegacy(); this.display(); }));
+          .addButton((btn) => btn.setButtonText("Migrate").onClick(async () => { await this.plugin.migrateLegacy(); if (current()) this.display(); }));
       } else {
-        new Setting(containerEl).setName("Connect")
+        if (this.plugin.connectionProblem) new Setting(containerEl).setName("Status").setDesc(this.plugin.connectionMessage);
+        new Setting(containerEl).setName(this.plugin.connectionProblem === "authorization" ? "Reconnect" : "Connect")
     // eslint-disable-next-line obsidianmd/ui/sentence-case -- 1Password is a product name.
           .setDesc("Google can read and download all files your account can access. Root folders only filter searches. Authenticate using the dedicated 1Password item.")
-          .addButton((btn) => btn.setButtonText("Connect").setCta().onClick(async () => { await this.plugin.startDriveAuthFlow(); this.display(); }));
-        if (this.plugin.settings.connected) {
-    // eslint-disable-next-line obsidianmd/ui/sentence-case -- 1Password is a product name.
-          new Setting(containerEl).setName("Reload credentials").setDesc("Unlock 1Password and retry loading this session.")
-            .addButton((btn) => btn.setButtonText("Reload").onClick(async () => {
-    // eslint-disable-next-line obsidianmd/ui/sentence-case -- 1Password is a product name.
-              try { await this.plugin.loadCredentialSession(); } catch { new Notice("Could not load 1Password credentials. Unlock the app and check item access."); }
-              this.display();
+          .addButton((btn) => btn.setButtonText(this.plugin.connectionProblem === "authorization" ? "Reconnect" : "Connect").setCta().onClick(async () => { await this.plugin.startDriveAuthFlow(); if (current()) this.display(); }));
+        if (this.plugin.settings.connected && this.plugin.connectionProblem !== "authorization") {
+          new Setting(containerEl).setName("Retry connection").setDesc(this.plugin.connectionMessage)
+            .addButton((btn) => btn.setButtonText("Retry").onClick(async () => {
+              btn.setDisabled(true);
+              try { await this.plugin.retryConnection(); } finally { btn.setDisabled(false); if (current()) this.display(); }
             }));
         }
       }
     } else {
-      new Setting(containerEl).setName("Status").setDesc(`Connected as ${this.plugin.settings.accountEmail ?? "unknown"}`);
+      new Setting(containerEl).setName("Status").setDesc(this.plugin.connectionProblem ? this.plugin.connectionMessage : `Connected as ${this.plugin.settings.accountEmail ?? "unknown"}`);
+      if (this.plugin.connectionProblem === "transient" || this.plugin.connectionProblem === "credentials") new Setting(containerEl).setName("Retry connection")
+        .addButton((btn) => btn.setButtonText("Retry").onClick(async () => {
+          btn.setDisabled(true);
+          try { await this.plugin.retryConnection(); } finally { btn.setDisabled(false); if (current()) this.display(); }
+        }));
     }
     new Setting(containerEl).setName("Disconnect / sign out")
       .setDesc("Disconnect locally and remove the saved refresh token. This does not revoke Google access.")
-      .addButton((btn) => btn.setButtonText("Disconnect").setWarning().onClick(async () => { await this.plugin.disconnect(); this.display(); }));
+      .addButton((btn) => btn.setButtonText("Disconnect").setWarning().onClick(async () => { await this.plugin.disconnect(); if (current()) this.display(); }));
 
     if (this.plugin.hasLegacyCredentials) return;
 
@@ -71,7 +87,7 @@ export class DriveLinkSettingsTab extends PluginSettingTab {
       });
     }
 
-    this.plugin.settings.roots.forEach((root: DriveRoot, index: number) => {
+    this.plugin.settings.roots.forEach((root: DriveRoot) => {
       const desc = root.driveName
         ? `${root.driveName} — ${root.id}`
         : `My Drive — ${root.id}`;
@@ -81,7 +97,8 @@ export class DriveLinkSettingsTab extends PluginSettingTab {
         .setDesc(desc)
         .addToggle((toggle) => {
           toggle.setValue(root.enabled).onChange(async (value) => {
-            this.plugin.settings.roots[index].enabled = value;
+            root.enabled = value;
+            void this.plugin.refreshFolderCache();
             await this.plugin.saveSettings();
           });
         })
@@ -101,7 +118,7 @@ export class DriveLinkSettingsTab extends PluginSettingTab {
           .setButtonText("Add root")
           .setDisabled(!this.plugin.isConnected)
           .onClick(() => {
-            this.plugin.openRootPickerModal(() => this.display());
+            this.plugin.openRootPickerModal(() => { if (current()) this.display(); });
           });
       });
 
@@ -115,10 +132,18 @@ export class DriveLinkSettingsTab extends PluginSettingTab {
           .onClick(async () => {
             btn.setButtonText("Refreshing...");
             btn.setDisabled(true);
-            await this.plugin.refreshFolderCache();
-            btn.setButtonText("Refresh");
-            btn.setDisabled(false);
-            new Notice("Folder tree refreshed.");
+            try {
+              const pending = this.plugin.refreshFolderCache();
+              const revision = this.plugin.folderCache.revision;
+              this.manualRefreshRevision = revision;
+              const outcome = await pending;
+              if (current() && revision === this.plugin.folderCache.revision && outcome === "success") new Notice("Folder tree refreshed.");
+              if (current() && revision === this.plugin.folderCache.revision && outcome === "failed") { new Notice(this.plugin.connectionMessage); this.display(); }
+            } finally {
+              this.manualRefreshRevision = null;
+              btn.setButtonText("Refresh");
+              btn.setDisabled(false);
+            }
           });
       });
   }

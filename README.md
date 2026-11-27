@@ -63,3 +63,7 @@ The plugin loads credentials once per connected session. Locking 1Password after
 npm install
 npm run dev
 ```
+
+### Reconnecting Google Drive
+
+Google may expire refresh tokens for an OAuth consent screen in External/Testing mode after seven days when using the Drive scope. See [Google’s token expiration policy](https://developers.google.com/identity/protocols/oauth2#expiration). Use **Reconnect** in plugin settings to authorize again; existing roots and attached links are retained. For temporary connection problems, use **Retry**. If 1Password cannot load the dedicated item, unlock it and check access before retrying. Legacy credentials require the explicit **Migrate to 1Password** action; if Google rejects the old authorization, connect again after resolving the migration.

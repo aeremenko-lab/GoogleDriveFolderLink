@@ -5,6 +5,7 @@ import type { CachedFolder } from "./types";
 export class AttachDriveFolderModal extends FuzzySuggestModal<CachedFolder> {
   plugin: GoogleDriveFolderLinkPlugin;
   file: TFile;
+  private unsubscribe: (() => void) | null = null;
 
   constructor(plugin: GoogleDriveFolderLinkPlugin, file: TFile) {
     super(plugin.app);
@@ -15,14 +16,33 @@ export class AttachDriveFolderModal extends FuzzySuggestModal<CachedFolder> {
     this.emptyStateText = this.getEmptyStateText();
   }
 
+  onOpen(): void {
+    void super.onOpen();
+    this.unsubscribe = this.plugin.folderCache.subscribe(() => {
+      this.emptyStateText = this.getEmptyStateText();
+      this.setInstructions(this.buildInstructions());
+      const self = this as unknown as { updateSuggestions?: () => void };
+      self.updateSuggestions?.();
+    });
+  }
+
+  onClose(): void {
+    this.unsubscribe?.();
+    this.unsubscribe = null;
+    super.onClose();
+  }
+
   private buildInstructions(): { command: string; purpose: string }[] {
     const frontmatter =
       this.app.metadataCache.getFileCache(this.file)?.frontmatter;
     const currentUrl = frontmatter?.["googleDriveFolderUrl"] as string | undefined;
-    if (currentUrl) {
-      return [{ command: "", purpose: `Currently attached: ${currentUrl}` }];
-    }
-    return [];
+    const instructions = currentUrl ? [{ command: "", purpose: `Currently attached: ${currentUrl}` }] : [];
+    if (this.plugin.folderCache.state === "error") instructions.push({ command: "", purpose: this.incompleteText() });
+    return instructions;
+  }
+
+  private incompleteText(): string {
+    return this.plugin.folderCache.failure === "authorization" ? "Folder tree is incomplete. Reconnect in settings." : "Folder tree is incomplete. Retry in settings.";
   }
 
   private getEmptyStateText(): string {
@@ -33,11 +53,12 @@ export class AttachDriveFolderModal extends FuzzySuggestModal<CachedFolder> {
     if (this.plugin.folderCache.state === "crawling") {
       return "Loading folder tree...";
     }
+    if (this.plugin.folderCache.state === "error") return this.incompleteText();
     return "No folders found under configured roots.";
   }
 
   getItems(): CachedFolder[] {
-    return this.plugin.folderCache.getAllFolders();
+    return this.plugin.folderCache.getAllFolders().filter((folder) => this.plugin.isSelectableFolder(folder));
   }
 
   getItemText(item: CachedFolder): string {

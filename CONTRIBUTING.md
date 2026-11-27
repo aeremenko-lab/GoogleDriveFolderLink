@@ -100,3 +100,5 @@ ln -sf "$(pwd)/styles.css" "$PLUGIN_DIR/styles.css"
 ├── esbuild.config.mjs     # Build configuration
 └── tsconfig.json          # TypeScript configuration
 ```
+
+Google refresh responses must classify `invalid_grant` and Drive 401 as authorization failures, without displaying provider text. Other connection errors remain retryable. A saved item reference is not a validated Google session; startup validates it before showing Connected. Canceled crawls must not change current UI state, and partial results must be labeled incomplete. Google External/Testing refresh tokens for the Drive scope can expire after seven days; see [Google�s expiration policy](https://developers.google.com/identity/protocols/oauth2#expiration). Reconnect uses the existing authorization flow and retains roots and links.
