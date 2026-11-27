@@ -19,15 +19,30 @@ function fixture(handler) {
 
   class Plugin { async saveData() {} }
   class Modal {
-    constructor(app) { this.app = app; }
+    constructor(app) {
+      this.app = app;
+      this.resultContainerEl = { scrollTop: 0 };
+      this.chooser = {
+        values: null, selectedItem: 0,
+        setSelectedItem(index) { this.selectedItem = index; },
+      };
+    }
     setPlaceholder() {}
     setInstructions() {}
-    onOpen() {}
+    onOpen() { this.query = ""; this.updateSuggestions(); }
+    getSuggestions(query) {
+      return this.getItems().filter(item => item.name.includes(query)).map(item => ({ item }));
+    }
     onClose() {}
     open() { opened.push(this); }
     close() {}
     updateSuggestions() {
-      if (this.getItems) this.renderedOptions = this.getItems();
+      if (this.getItems) {
+        this.chooser.values = this.getSuggestions(this.query);
+        this.renderedOptions = this.chooser.values.map(match => match.item);
+        this.chooser.setSelectedItem(0);
+        this.resultContainerEl.scrollTop = 0;
+      }
     }
   }
   class Setting {
@@ -291,4 +306,32 @@ test('attachment propagates unrelated frontmatter errors', async () => {
     await assert.rejects(f.plugin.attachFolderToFile({}, f.modal.getItems()[0]), error => error === failure);
     assert.ok(!f.notices.some(text => text.startsWith('Attached:')));
   } finally { f.restore(); }
+});
+
+test('background crawl preserves the highlighted folder until the search changes', async () => {
+  const reached = deferred();
+  const release = deferred();
+  const f = fixture(async id => {
+    if (id === 'A') return [child('first', id), child('second', id)];
+    if (id !== 'first') return [];
+    reached.resolve();
+    await release.promise;
+    return [child('later', id)];
+  });
+  try {
+    const crawl = f.plugin.refreshFolderCache();
+    await reached.promise;
+    f.modal.chooser.setSelectedItem(1);
+    f.modal.resultContainerEl.scrollTop = 40;
+    release.resolve();
+    await crawl;
+    assert.equal(f.modal.renderedOptions[f.modal.chooser.selectedItem].id, 'second');
+    f.plugin.folderCache.notify();
+    assert.equal(f.modal.renderedOptions[f.modal.chooser.selectedItem].id, 'second');
+    assert.equal(f.modal.resultContainerEl.scrollTop, 40);
+    assert.ok(f.modal.renderedOptions.some(item => item.id === 'later'));
+    f.modal.query = 'later';
+    f.modal.updateSuggestions();
+    assert.deepEqual(f.modal.renderedOptions.map(item => item.id), ['later']);
+  } finally { release.resolve(); f.restore(); }
 });

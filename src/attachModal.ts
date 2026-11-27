@@ -21,9 +21,30 @@ export class AttachDriveFolderModal extends FuzzySuggestModal<CachedFolder> {
     this.unsubscribe = this.plugin.folderCache.subscribe(() => {
       this.emptyStateText = this.getEmptyStateText();
       this.setInstructions(this.buildInstructions());
-      const self = this as unknown as { updateSuggestions?: () => void };
-      self.updateSuggestions?.();
+      this.refreshFolderSuggestions();
     });
+  }
+
+  private refreshFolderSuggestions(): void {
+    // SuggestModal resets its chooser and scrolls to row zero on every refresh.
+    // Its refresh and selection APIs are internal to Obsidian.
+    const modal = this as unknown as {
+      updateSuggestions?: () => void;
+      chooser?: {
+        values: FuzzyMatch<CachedFolder>[] | null;
+        selectedItem: number;
+        setSelectedItem(index: number, event: null): void;
+      };
+    };
+    const chooser = modal.chooser;
+    const selectedId = chooser?.values?.[chooser.selectedItem]?.item.id;
+    const scrollTop = this.resultContainerEl?.scrollTop;
+    modal.updateSuggestions?.();
+    if (!selectedId || !chooser?.values) return;
+    const index = chooser.values.findIndex(match => match.item.id === selectedId);
+    if (index < 0) return;
+    chooser.setSelectedItem(index, null);
+    if (scrollTop !== undefined) this.resultContainerEl.scrollTop = scrollTop;
   }
 
   onClose(): void {

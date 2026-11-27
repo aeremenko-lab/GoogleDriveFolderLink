@@ -2,6 +2,7 @@
 
 ### 2026-11-27 — STAROSTA-T14
 
+- Fixed the attachment picker jumping to the first row during background folder discovery. Cache refreshes preserve the highlighted folder by Drive ID and restore the scroll position. All 78 tests, lint, and the production build passed. Installed the hash-verified build in Universe2, reloaded it, and confirmed the plugin is enabled. Anton confirmed the picker works in Universe2.
 - Updated PLAN.md with Anton's approved session caching: one credential load per connected session; silent Google access-token renewals; no repeated 1Password reads/writes for normal requests.
 - Made the locking tradeoff explicit: locking 1Password does not clear the plugin's memory; Disconnect/unload/exit ends the credential session.
 - Added offline op-call-count assertions and live Windows checks for renewal while 1Password is locked; prompt counts must be observed, not promised.
